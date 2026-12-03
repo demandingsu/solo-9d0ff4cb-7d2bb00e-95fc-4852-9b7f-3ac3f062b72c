@@ -173,6 +173,12 @@ class BatchResultOut(BaseModel):
     ok: bool
     result: Optional[dict] = None
     error: Optional[str] = None
+    # 取样单笔的退单 / 冲突结构化信息（仅 confirm_order 失败时填写；
+    # 其余操作或旧客户端不使用时为 None，原有字段与回包格式不变）。
+    order_no: Optional[str] = None
+    item_count: Optional[int] = None
+    reason: Optional[str] = None
+    conflict_item: Optional[int] = None
 
 
 class BatchOut(BaseModel):
@@ -180,6 +186,15 @@ class BatchOut(BaseModel):
     executed: int
     failed_at: Optional[int] = None
     results: List[BatchResultOut]
+
+
+class OrderLedgerOut(BaseModel):
+    """取样单台账一行：同一单号只可能有一条终局记录。"""
+    order_no: str
+    status: Literal["confirmed", "rejected"]
+    item_count: int
+    reason: Optional[str] = None
+    created_at: str
 
 
 class ErrorOut(BaseModel):

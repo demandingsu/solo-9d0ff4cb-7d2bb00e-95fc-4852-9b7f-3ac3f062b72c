@@ -262,12 +262,79 @@ def query_old_box(conn, old_box_no: str, start_cm: int, end_cm: int) -> dict:
     }
 
 
+# ---------- 取样单统一办理（单笔 / 批量共用） ----------
+
+# 每张单在调用方事务内使用的内层保存点名（批量在外层 sp_<index> 之内嵌套）。
+_ORDER_SAVEPOINT = "sp_order_apply"
+
+
+def submit_order(conn: sqlite3.Connection,
+                  payload: schemas.OrderConfirmIn) -> dict:
+    """办理一张取样单，单笔端点与批量端点共用的唯一入口。
+
+    调用方必须已经开启写事务（单端点走 ``_tx`` 的 ``BEGIN IMMEDIATE``；
+    批量端点在外层 ``BEGIN IMMEDIATE`` 内按笔开 ``sp_<index>``）。
+
+    台账语义（修复退单登记与同号并发）：
+
+    - ``orders.order_no`` 是 PRIMARY KEY，配合 ``BEGIN IMMEDIATE`` 的写锁，
+      同一单号在任何时刻只有一个办理者能进入决策；
+    - 业务退单时，先回滚本单保存点（撤掉本单可能已写的耗用/拆段），
+      再在**同一事务**内写入一条 ``rejected`` 台账（单号、项数、原因），
+      随外层事务一起提交——不再像旧实现那样在事务外补记，
+      因此不存在“退单已回报但台账缺失、原单号还能再确认”的窗口；
+    - 同号重提 / 并发办理时，``confirm_order`` 开头的台账检查抛出
+      :class:`Conflict`（HTTP 409 单号冲突），台账永远只有一条
+      confirmed 或 rejected。
+
+    返回结构化结果（业务退单不抛异常，便于批量逐笔收集并停止后续）::
+
+        {"ok": True,  "response": <OrderConfirmOut 字典>}
+        {"ok": False, "order_no": ..., "item_count": n,
+         "reason": ..., "conflict_item": ...}
+    """
+    conn.execute(f"SAVEPOINT {_ORDER_SAVEPOINT}")
+    try:
+        confirmed = confirm_order(conn, payload)
+    except OrderRejected as exc:
+        # 撤掉本单自身的全部箱位/耗用写入（前置校验阶段通常尚未写入，
+        # 提交阶段的防御性拆分也由此保证随退单整体撤销）。
+        conn.execute(f"ROLLBACK TO SAVEPOINT {_ORDER_SAVEPOINT}")
+        conn.execute(f"RELEASE SAVEPOINT {_ORDER_SAVEPOINT}")
+        # 退单台账与外层事务同生共死：单笔由 _tx 提交；
+        # 批量由循环结束后的外层 COMMIT 一并提交（前序已办成的笔保留）。
+        conn.execute(
+            "INSERT INTO orders(order_no, status, item_count, reason) "
+            "VALUES(?, 'rejected', ?, ?)",
+            (payload.order_no, len(payload.items), exc.reason),
+        )
+        return {
+            "ok": False,
+            "order_no": payload.order_no,
+            "item_count": len(payload.items),
+            "reason": exc.reason,
+            "conflict_item": exc.conflict_item,
+        }
+    else:
+        conn.execute(f"RELEASE SAVEPOINT {_ORDER_SAVEPOINT}")
+        return {"ok": True, "response": confirmed}
+
+
 # ---------- 取样单确认 ----------
 
 def confirm_order(conn, payload: schemas.OrderConfirmIn) -> dict:
-    if conn.execute("SELECT 1 FROM orders WHERE order_no=?",
-                    (payload.order_no,)).fetchone():
-        raise Conflict(f"取样单号 {payload.order_no} 已存在")
+    existing = conn.execute(
+        "SELECT status FROM orders WHERE order_no=?",
+        (payload.order_no,),
+    ).fetchone()
+    if existing is not None:
+        # 台账中已有该单号的终局记录（confirmed 或 rejected）：
+        # 同号重提 / 并发的其他提交一律按单号冲突处理。
+        raise Conflict(
+            f"取样单号 {payload.order_no} 已办理（台账状态："
+            f"{'确认成功' if existing['status'] == 'confirmed' else '业务退单'}），"
+            "单号冲突，请勿重复提交"
+        )
 
     items = payload.items
 
@@ -381,3 +448,22 @@ def list_boxes(conn) -> List[dict]:
             "segments": segs,
         })
     return out
+
+
+# ---------- 取样单台账浏览 ----------
+
+def list_orders(conn) -> List[dict]:
+    """取样单台账：每一个单号恰好一条终局记录（confirmed / rejected）。"""
+    return [
+        {
+            "order_no": r["order_no"],
+            "status": r["status"],
+            "item_count": r["item_count"],
+            "reason": r["reason"],
+            "created_at": r["created_at"],
+        }
+        for r in conn.execute(
+            "SELECT order_no, status, item_count, reason, created_at "
+            "FROM orders ORDER BY created_at, rowid"
+        ).fetchall()
+    ]
